@@ -44,8 +44,10 @@ AA Next keeps that work and continues it.
 
 ## Getting it
 
-You'll need a rooted phone with LSPosed or Vector, and Android Auto 18.2. AA Next hooks Android Auto's
-internal code, which changes with every version.
+You'll need a rooted phone with LSPosed or Vector, and Android Auto 18.3. AA Next hooks Android Auto's
+internal code, which changes with every version. A future Android Auto update can disable individual
+features until AA Next is updated; each hook fails on its own and reports its status in the app instead of
+taking Android Auto down. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 AA Next has its own package name, so Android treats it as a separate app. Disable the old AA Mods module in
 your Xposed manager before enabling AA Next; settings don't carry over between the two.
