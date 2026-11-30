@@ -11,18 +11,19 @@ import org.luckypray.dexkit.query.matchers.MethodMatcher
 import org.luckypray.dexkit.wrap.DexMethod
 import java.io.File
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.zip.ZipFile
 
 /**
  * Android Auto keeps the names of its manifest components, of the GMS Car API and of the framework
  * methods it overrides, and renames every other class (about 25,000 of them) with each build, often
  * reusing the old names for different classes. So every hook has two ways to find what it needs: the
- * name it had in 18.2, accepted only when the class still has the method with the expected signature,
- * and a DexKit query over the installed APK that finds it again from the kept types in its signature,
- * its shape, or the strings it logs.
+ * name it had when the hook was written, accepted only when the class still has the method with the
+ * expected signature or shape, and a DexKit query over the installed APK that finds it again from the
+ * kept types in its signature, its shape, or the strings it logs.
  *
- * The name is always tried first: on 18.2 nothing is parsed, so the queries cost nothing until an
- * update renames something. The dex is then read once per process (DexKit's native library, taken
+ * The name is always tried first. A reused name that fails its accept check falls through to the
+ * query; while a name still fits, nothing is parsed. The dex is then read once per process (DexKit's native library, taken
  * from the module's own APK) and the answer written to Android Auto's cache directory, so the next
  * process and every start after that only read a line. The log says which path found each hook
  * ("dex: frame.rate = ...") or that neither did.
@@ -46,33 +47,53 @@ class Dex(private val apk: File?, private val cache: File?, private val cl: Clas
 
     /**
      * A method of Android Auto: [methodName] on [className] with exactly [params] when that still
-     * exists (the 18.2 name), otherwise the single method [query] describes.
+     * exists (the name the hook was written against), otherwise the single method [query] describes. [accept] is what keeps a
+     * reused name or a loose query from pointing the hook at something unrelated: it checks the same
+     * shape the query does, and abstract declarations are never hookable.
      */
-    fun method(key: String, className: String, methodName: String, vararg params: Any?, query: MethodMatcher.() -> Unit): Method? {
+    fun method(
+        key: String,
+        className: String,
+        methodName: String,
+        vararg params: Any?,
+        accept: (Method) -> Boolean = { true },
+        query: MethodMatcher.() -> Unit,
+    ): Method? {
         // A renamed parameter type makes the name lookup throw rather than miss
         try {
-            XposedHelpers.findMethodExactIfExists(className, cl, methodName, *params)?.let { return it }
+            XposedHelpers.findMethodExactIfExists(className, cl, methodName, *params)?.let { named ->
+                if (!Modifier.isAbstract(named.modifiers) && runCatching { accept(named) }.getOrDefault(false)) {
+                    return named
+                }
+            }
         } catch (_: Throwable) {
             // Fall through to the query
         }
-        val descriptor = answer(key) { dex ->
+        val descriptors = answer(key) { dex ->
             val found = dex.findMethod { matcher(MethodMatcher().apply(query)) }
-            if (found.size != 1) {
-                log("dex: $key matched ${found.size} methods: ${found.take(6).joinToString()}")
+            if (found.isEmpty()) {
+                log("dex: $key matched no methods")
                 return@answer null
             }
-            found[0].toDexMethod().toString()
+            found.joinToString("|") { it.toDexMethod().toString() }
         } ?: return null
-        return try {
-            DexMethod.deserialize(descriptor).getMethodInstance(cl)
-        } catch (t: Throwable) {
-            log("dex: $key no longer loads ($descriptor): $t")
-            null
+        val usable = descriptors.split("|").filter { it.isNotBlank() }.mapNotNull { descriptor ->
+            try {
+                DexMethod.deserialize(descriptor).getMethodInstance(cl)
+            } catch (t: Throwable) {
+                log("dex: $key no longer loads ($descriptor): $t")
+                null
+            }
+        }.filter { !Modifier.isAbstract(it.modifiers) && runCatching { accept(it) }.getOrDefault(false) }
+        if (usable.size != 1) {
+            log("dex: $key matched ${usable.size} usable methods for ${descriptors.take(300)}")
+            return null
         }
+        return usable[0]
     }
 
     /**
-     * A class of Android Auto: [name] when it still exists (the 18.2 name) and passes [accept], otherwise
+     * A class of Android Auto: [name] when it still exists (the name the hook was written against) and passes [accept], otherwise
      * the single class [query] describes. [accept] is what keeps a reused name from pointing the hooks at
      * a different class: shape it checks the same things the query does.
      */
@@ -123,7 +144,7 @@ class Dex(private val apk: File?, private val cache: File?, private val cl: Clas
         } ?: return emptyList()
         return descriptors.split('|').filter { it.isNotBlank() }.mapNotNull {
             runCatching { DexMethod.deserialize(it).getMethodInstance(cl) }.getOrNull()
-        }.toList()
+        }.filter { !Modifier.isAbstract(it.modifiers) }.toList()
     }
 
     /** Frees the native dex index; a later query reads the dex files again. */
