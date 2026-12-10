@@ -132,10 +132,10 @@ class Entry : IXposedHookLoadPackage {
         reportStatus(lpparam.processName)
     }
 
-    // Every Phenotype flag is read through one handle base class (xgr in 18.2), whose b field holds the
-    // flag name: ew() reads it, ex(Context) reads it with a context, and the typed handles (boolean,
-    // long, double) resolve through ez(), where their own getters end up too. The class name changes
-    // with every build, but it is the one class that logs "Invalid Phenotype flag value for flag ".
+    // Every Phenotype flag is read through one handle base class (xgr in 18.2, xub in 18.3.165004), whose b
+    // field holds the flag name: ev() reads it, ew(Context) reads it with a context, and the typed handles
+    // (boolean, long, double) resolve through it too. The class name changes with every build, but it is the
+    // one class that logs "Invalid Phenotype flag value for flag ".
     private fun hookFlags() {
         val overrides = flagOverrides()
         val allowAll = if (Prefs.on(prefs, Prefs.ANY_APP_LAUNCHER)) setOf(PHONE_APPS_FILTER) else emptySet()
@@ -161,9 +161,17 @@ class Entry : IXposedHookLoadPackage {
                 }
             }
         }
-        // The accept check is what tells a reused class name from the real one: the handle must still have
-        // an Object-returning getter with no arguments
-        val holder = dex.clazz("flags", "xfj", accept = { c -> c.declaredMethods.any { Modifier.isPublic(it.modifiers) && it.returnType == Any::class.java && it.parameterCount == 0 } }) {
+        // The accept check is what tells a reused class name from the real one: the handle keeps its flag name in
+        // a non-static String field and exposes both generic getters, ev() and ew(Context). 18.3.165004 reused
+        // xfj for a Long supplier that still has one no-arg Object method, so a single getter is not enough
+        val holder = dex.clazz("flags", "xub", accept = { c ->
+            c.declaredFields.any { !Modifier.isStatic(it.modifiers) && it.type == String::class.java } &&
+                c.declaredMethods.count { m ->
+                    Modifier.isPublic(m.modifiers) && !Modifier.isStatic(m.modifiers) &&
+                        m.returnType == Any::class.java &&
+                        (m.parameterCount == 0 || (m.parameterCount == 1 && m.parameterTypes[0] == Context::class.java))
+                } >= 2
+        }) {
             usingEqStrings(PHENOTYPE_INVALID_FLAG)
         } ?: error("no flag handle class")
         var getters = 0
@@ -178,11 +186,15 @@ class Entry : IXposedHookLoadPackage {
             getters++
         }
         if (getters == 0) log("flags: ${holder.name} has no getters")
-        // The typed handles (boolean, long, double) read through their own m() straight into ez(), which the two
-        // getters above never see. ez() is where every read ends up, so overriding its result covers both.
+        // The typed handles (boolean, long, double) read through their own m() straight into the value method,
+        // which the two getters above never see. In 18.3 that is ey(source, Context, boolean), the one method
+        // every read ends up in (18.2: ez(Context)), so overriding its result covers both. It also keeps the
+        // overrides alive when the typed-getter query below cannot run.
         val resolver = holder.declaredMethods.firstOrNull {
-            it.returnType == Any::class.java && it.parameterCount == 2 &&
-                it.parameterTypes[1] == Context::class.java && !Modifier.isStatic(it.modifiers)
+            it.returnType == Any::class.java && !Modifier.isStatic(it.modifiers) &&
+                ((it.parameterCount == 3 && it.parameterTypes[1] == Context::class.java &&
+                    it.parameterTypes[2] == Boolean::class.javaPrimitiveType) ||
+                    (it.parameterCount == 2 && it.parameterTypes[1] == Context::class.java))
         }
         resolver?.let { XposedBridge.hookMethod(it, hook) }
         // The typed handles cache their value in a volatile field and their l(Context) getter returns that
@@ -200,10 +212,16 @@ class Entry : IXposedHookLoadPackage {
             dex.methods("flags.typed.${type.simpleName}") {
                 returnType(type)
                 paramTypes(Context::class.java)
+            } + dex.methods("flags.typed.cached.${type.simpleName}") {
+                returnType(type)
+                paramCount(0)
             }
-        }.filter { root.isAssignableFrom(it.declaringClass) }
+        }.filter {
+            Modifier.isPublic(it.modifiers) && !Modifier.isStatic(it.modifiers) &&
+                root.isAssignableFrom(it.declaringClass)
+        }
         typed.forEach { XposedBridge.hookMethod(it, hook) }
-        log("overriding ${overrides.size + allowAll.size} flags through $getters getters, " +
+        log("flags: ${holder.name} overrides ${overrides.size + allowAll.size} flags through $getters getters, " +
             (resolver?.let { "${it.name} " } ?: "") + "and ${typed.size} typed getters")
         Status.installed("flags", "${overrides.size + allowAll.size} flags overridden")
     }
@@ -456,46 +474,50 @@ class Entry : IXposedHookLoadPackage {
     }
 
     // Setup refuses to project until the Google app, Maps and Speech Services are installed and up to date.
-    // try (jadx names it Ctry: "try" is a Java keyword) checks one required package: 1 means OK (a is the package;
-    // the gearhead self-check subclasses it and overrides a, so it is left alone). Without the Google app Android
-    // Auto also hides every messaging app: lab.c (installed-and-enabled check for the Google app, asked by the
-    // messaging gates) forces them kept. Maps can't be hidden in the launcher customisation like other apps; that
-    // check is still unmapped.
+    // twt checks one required package from its "package:version[:class]" string: a(Context) returns 1 when OK,
+    // 2 when outdated and 3 when missing (or optional). Its twu subclass checks the beta package and the
+    // gearhead self-check itself, so only plain twt instances are forced. Without the Google app Android Auto
+    // also hides every messaging app: ldt.c (installed-and-enabled check for the Google app, asked by the
+    // messaging gates) forces them kept. Maps can't be hidden in the launcher customisation like other apps;
+    // that check is still unmapped. (18.2: try and lab.)
     private fun hookForcedApps() {
+        val checker = XposedHelpers.findClass("twt", cl)
         val ok = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (XposedHelpers.getObjectField(param.thisObject, "a") != GEARHEAD) param.result = 1
+                // twu (the beta/gearhead check) overrides a(Context) and enforces its own version, so leave it alone
+                if (param.thisObject.javaClass != checker) return
+                param.result = 1
             }
         }
-        XposedHelpers.findAndHookMethod("try", cl, "a", Context::class.java, ok)
+        XposedHelpers.findAndHookMethod(checker, "a", Context::class.java, ok)
         // Without the Google app Android Auto hides every messaging app; keep them
-        XposedHelpers.findAndHookMethod("lab", cl, "c", Context::class.java, XC_MethodReplacement.returnConstant(true))
-        log("forced apps: try.a always ok, lab.c always installed")
+        XposedHelpers.findAndHookMethod("ldt", cl, "c", Context::class.java, XC_MethodReplacement.returnConstant(true))
+        log("forced apps: twt.a always ok, ldt.c always installed")
     }
 
-    // kek.u(pkg, category, fullCheck, allowedNativeCategories) is where every car app check ends up (the verdict
-    // behind kek.q's denied-packages cache): a blocklist, the manifest check (a <uses> for the category in the
-    // app's car XML, which keb.a finds and keb.c applies), then Play Store and signature checks. Keep only the
-    // manifest check, so sideloaded apps work and undeclared ones stay out. kek.s passes fullCheck for the checks
-    // that must enforce it; kek.t's quick checks only ask whether the package is usable. keb is the manifest
-    // verifier and sbu is the category enum (NATIVE_APP is sbu.j). (18.2: jxa.v with jws and rtb.)
+    // khx.t(pkg, category, fullCheck, allowedNativeCategories) is where every car app check ends up (the verdict
+    // behind khx.q's denied-packages cache): a blocklist, the manifest check (a <uses> for the category in the
+    // app's car XML, which kho.a finds and kho.c applies), then Play Store and signature checks. Keep only the
+    // manifest check, so sideloaded apps work and undeclared ones stay out. khx.s passes fullCheck for the checks
+    // that must enforce it; khx.t's quick checks only ask whether the package is usable. kho is the manifest
+    // verifier and sgq is the category enum (NATIVE_APP is sgq.j). (18.2: jxa.v with jws and rtb.)
     private fun hookAppAllowlist() {
-        val validator = XposedHelpers.findClass("kek", cl)
-        val sbu = XposedHelpers.findClass("sbu", cl)
-        val manifest = XposedHelpers.findClass("keb", cl)
+        val validator = XposedHelpers.findClass("khx", cl)
+        val category = XposedHelpers.findClass("sgq", cl)
+        val manifest = XposedHelpers.findClass("kho", cl)
         val declaresUses = XposedHelpers.findMethodExact(
             manifest, "c",
-            android.content.res.Resources::class.java, Integer::class.java, String::class.java, sbu,
+            android.content.res.Resources::class.java, Integer::class.java, String::class.java, category,
         )
-        val nativeApp = runCatching { XposedHelpers.getStaticObjectField(sbu, "j") }.getOrNull()
-            ?: (sbu.enumConstants ?: error("sbu is not an enum")).last()
+        val nativeApp = runCatching { XposedHelpers.getStaticObjectField(category, "j") }.getOrNull()
+            ?: (category.enumConstants ?: error("sgq is not an enum")).last()
         val hook = object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam): Any {
                 val pkg = param.args[0] as? String ?: return false
-                // kek.t only asks whether the package is usable; only kek.s enforces the <uses> declaration
+                // khx.t only asks whether the package is usable; only khx.s enforces the <uses> declaration
                 if (param.args[2] != true || param.args[1] === nativeApp) return true
-                // keb.c reads the car XML metadata itself and skips OEM/first-party apps, exactly like keb.u
-                val manifestChecker = XposedHelpers.getObjectField(param.thisObject, "s")
+                // kho.c reads the car XML metadata itself and skips OEM/first-party apps, like Android Auto's own check
+                val manifestChecker = XposedHelpers.getObjectField(param.thisObject, "t")
                 return try {
                     declaresUses.invoke(manifestChecker, null, null, pkg, param.args[1]) as Boolean
                 } catch (_: Throwable) {
@@ -503,18 +525,18 @@ class Entry : IXposedHookLoadPackage {
                 }
             }
         }
-        // u needs the category and callback types, so find it by name and shape rather than spelling out the
+        // t needs the category and callback types, so find it by name and shape rather than spelling out the
         // whole signature
         var hooked = 0
         for (method in validator.declaredMethods) {
-            if (method.name != "u" || method.parameterCount != 4) continue
+            if (method.name != "t" || method.parameterCount != 4) continue
             if (method.parameterTypes[0] != String::class.java) continue
             if (method.parameterTypes[2] != Boolean::class.javaPrimitiveType) continue
             XposedBridge.hookMethod(method, hook)
             hooked++
         }
         if (hooked == 0) error("no app allowlist method on ${validator.name}")
-        log("app allowlist: $hooked checks on ${validator.name}.u")
+        log("app allowlist: $hooked checks on ${validator.name}.t")
     }
 
     // With the microG switch Android Auto gets everything it would from Play Services from an installed microG app and
@@ -772,31 +794,30 @@ class Entry : IXposedHookLoadPackage {
         false
     }
 
-    // oas.b builds each display's startup layout (CarActivityLayoutConfig) and asks the provider (oay) of every app
-    // and map region for its startup intent (c()): obb/obc answer for the map regions with the default navigation
-    // app, while obd (the app region) answers with nothing, and an empty app region opens the dashboard. Point the
-    // app region at the launcher instead. 18.3 puts the app and map regions in one CarRegionGroup and allows only
-    // one of them to have a component on its initial intent (eoe.k), so the map providers must answer with an empty
-    // intent while the app region names the launcher. naa.get decides music autoplay once per drive; mzw.e is its
-    // "no autoplay: user opted out". (18.2: nta/ntd and msf/msb.)
+    // ofa and oex implement the startup layout's app and map regions: ofa.c answers for the app region (empty
+    // stock intent) and oex.c for the map and map-compat regions (oey/oez) with the default navigation app.
+    // 18.3 allows only one region in a group to name a component on its initial intent, so the map providers
+    // must answer with an empty intent while the app region names the launcher. Point the app region at the
+    // launcher instead, and disable autoplay: neb.get builds and caches an ndy decision (a is the ndx verdict,
+    // b the nav component), so force the cached decision to ndx.e, "no autoplay: user opted out". (18.2:
+    // nta/ntd and msf/msb.)
     private fun hookStartOnLauncher() {
-        // obb and obc (the map and map-compat regions) inherit this method from oba. Leaving their navigation
-        // component in place would give the group two initial intents with components, which 18.3 rejects. Install
-        // this first so a failure here leaves the app region's stock empty intent alone instead of crashing.
-        XposedHelpers.findAndHookMethod("oba", cl, "c", object : XC_MethodReplacement() {
+        // oex is shared by both map providers. Install this first so a failure here leaves the app region's
+        // stock empty intent alone instead of giving the group two initial intents with components.
+        XposedHelpers.findAndHookMethod("oex", cl, "c", object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam) = Intent()
         })
-        XposedHelpers.findAndHookMethod("obd", cl, "c", object : XC_MethodReplacement() {
+        XposedHelpers.findAndHookMethod("ofa", cl, "c", object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam) =
                 Intent().setComponent(ComponentName(GEARHEAD, APP_LAUNCHER))
         })
-        val decision = XposedHelpers.findClass("mzw", cl)
-        val result = XposedHelpers.findClass("mzx", cl)
-        XposedHelpers.findAndHookMethod("naa", cl, "get", object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("neb", cl, "get", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                val app = XposedHelpers.getObjectField(param.result ?: return, "b")
-                param.result = XposedHelpers.newInstance(
-                    result, arrayOf(decision, ComponentName::class.java), XposedHelpers.getStaticObjectField(decision, "e"), app,
+                // ndy.a is final: mutate the cached decision rather than replace the result, which neb caches
+                val decision = param.result ?: return
+                XposedHelpers.setObjectField(
+                    decision, "a",
+                    XposedHelpers.getStaticObjectField(XposedHelpers.findClass("ndx", cl), "e"),
                 )
             }
         })
@@ -888,7 +909,7 @@ class Entry : IXposedHookLoadPackage {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (!isCarKeyManager((param.args[0] as? Array<*>)?.firstOrNull())) return
                 val google = (param.args[1] as? Array<*>)?.firstOrNull() as? X509TrustManager ?: return
-                val context = AndroidAppHelper.currentApplication() ?: return
+                val context = (AndroidAppHelper.currentApplication() ?: bridgeContext()) ?: return
                 val certificate = moduleContext(context).assets.open("headunit/cert.pem").use {
                     CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
                 }
@@ -976,11 +997,11 @@ class Entry : IXposedHookLoadPackage {
     @Volatile private var openMedia: ComponentName? = null
     private val openApps = java.util.Collections.synchronizedMap(LinkedHashMap<ComponentName, String>())
 
-    // oaj.k(region, app, time) records the app now showing in a region, or null when it went away; obi.a() is the
-    // app's component and obi.b its category (obf: NAVIGATION, MEDIA, ...). obt.c is what a launcher item runs, and
-    // Android Auto doesn't put those through oaj.k, so record the tap as well. (18.2: nsj.k with nti, ntv.c.)
+    // oeg.k(region, app, time) records the app now showing in a region, or null when it went away; off.a() is the
+    // app's component and off.b its category (ofc: NAVIGATION, MEDIA, ...). ofr.c is what a launcher item runs, and
+    // Android Auto doesn't put those through oeg.k, so record the tap as well. (18.2: nsj.k with nti, ntv.c.)
     private fun trackOpenApps() {
-        XposedHelpers.findAndHookMethod("oaj", cl, "k", CAR_REGION_ID, "obi", Long::class.javaPrimitiveType, object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("oeg", cl, "k", CAR_REGION_ID, "off", Long::class.javaPrimitiveType, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val region = param.args[0]
                 val app = param.args[1]
@@ -1002,14 +1023,14 @@ class Entry : IXposedHookLoadPackage {
                 }
             }
         })
-        XposedHelpers.findAndHookMethod("obt", cl, "c", object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("ofr", cl, "c", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val app = XposedHelpers.getObjectField(param.thisObject, "c") as? Any ?: return
                 val component = XposedHelpers.callMethod(app, "a") as? ComponentName ?: return
                 recordOpenApp(component, appCategory(app) ?: "APP")
             }
         })
-        log("open apps: oaj.k and launcher taps record each app")
+        log("open apps: oeg.k and launcher taps record each app")
     }
 
     private fun recordOpenApp(component: ComponentName, category: String) {
@@ -1034,10 +1055,10 @@ class Entry : IXposedHookLoadPackage {
         null
     }
 
-    // ogb is the dashboard facade (ofm/ofx behind it) and p(boolean, animation) is the one entry point that shows
+    // okm is the dashboard facade (ofm/ofx behind it) and p(boolean, animation) is the one entry point that shows
     // the dashboard (map and cards); it first starts the default navigation app if none runs. Show it only when
     // navigation and music are both open; otherwise the rail button switches between the launcher and the one open
-    // app. oaj.f() is the app now showing. (18.2: nxu/nxk.p.)
+    // app. oeg.f() is the app now showing. (18.2: nxu/nxk.p.)
     private fun dashboardShowsOnlyOpenApps() {
         val dashboard = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
@@ -1052,23 +1073,23 @@ class Entry : IXposedHookLoadPackage {
             }
         }
         XposedHelpers.findAndHookMethod(
-            "ogb", cl, "p", Boolean::class.javaPrimitiveType,
+            "okm", cl, "p", Boolean::class.javaPrimitiveType,
             XposedHelpers.findClass(ANIMATION_PARAMS, cl), dashboard,
         )
         log("open apps: dashboard shows only open apps")
     }
 
-    // Android Auto's own way to start an app on the car screen (oak.k with the default car activity options). (18.2:
-    // nsk.i.)
+    // Android Auto's own way to start an app on the car screen (oeh.a() with i(Intent), which wraps k(Intent, shu)
+    // with the default car activity options). (18.2: nsk.i.)
     private fun startCarApp(component: ComponentName, intent: Intent = Intent()) {
-        val starter = XposedHelpers.callStaticMethod(XposedHelpers.findClass("oak", cl), "a")
+        val starter = XposedHelpers.callStaticMethod(XposedHelpers.findClass("oeh", cl), "a")
         XposedHelpers.callMethod(starter, "i", intent.setComponent(component))
     }
 
-    // The app now showing on the car display (oaj.f holds the main region's obi, whose a() is its component), read
+    // The app now showing on the car display (oeg.f holds the main region's off, whose a() is its component), read
     // before the recents screen opens so a second tap on the recents button can put that screen back
     private fun showingApp(): ComponentName? = runCatching {
-        val shown = XposedHelpers.callMethod(XposedHelpers.callStaticMethod(XposedHelpers.findClass("oaj", cl), "b"), "f")
+        val shown = XposedHelpers.callMethod(XposedHelpers.callStaticMethod(XposedHelpers.findClass("oeg", cl), "b"), "f")
         XposedHelpers.callMethod(shown, "a") as? ComponentName
     }.getOrNull()
 
@@ -1100,13 +1121,13 @@ class Entry : IXposedHookLoadPackage {
         startCarApp(ComponentName(GEARHEAD, RECENTS_HOST), Intent().putExtra(EXTRA_RECENTS, true))
     }
 
-    // The rail fragment (ovs, 18.2 onn) keeps the apps button (launcher_and_dashboard_icon), or next to phone apps the
+    // The rail fragment (pba, 18.2 onn) keeps the apps button (launcher_and_dashboard_icon), or next to phone apps the
     // exit button (native_app_exit_icon), alone in a FocusInterceptor at the rail's end with the mic stacked on it.
     // The recents button goes beside that interceptor, not inside it: the interceptor draws the button's focus ring,
     // requires its button as its only child, and throws on any other shape. A plain row takes over the interceptor's
     // slot and, for the apps button, its id, so the mic is still constrained to the pair and moves along with it.
     private fun recentsButton() {
-        XposedHelpers.findAndHookMethod("ovs", cl, "onViewCreated", View::class.java, Bundle::class.java, object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("pba", cl, "onViewCreated", View::class.java, Bundle::class.java, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val root = param.args[0] as View
                 fun id(name: String) = root.resources.getIdentifier(name, "id", GEARHEAD)
@@ -1126,8 +1147,8 @@ class Entry : IXposedHookLoadPackage {
     }
 
     // The taskbar's shortcuts are Android Auto's navigation, media and phone defaults plus its recent apps, so a
-    // phone app starts showing there once it is one of those recents. ovs is the rail fragment and ovs.c the model
-    // (ovg); its lazy u creates the recents model (ovf), whose m(List) publishes the list and writes the first three
+    // phone app starts showing there once it is one of those recents. pba is the rail fragment and pba.c the model
+    // (paq); its lazy u creates the recents model (paf), whose p(List) publishes the list and writes the first three
     // to RailHotseat_Recent_Apps_Key. Put the open phone apps there, newest first, and keep the recents Android Auto
     // put there itself. (18.2: onn/ona/omz with the omt item builder.)
     @Volatile private var rail: Any? = null
@@ -1136,7 +1157,7 @@ class Entry : IXposedHookLoadPackage {
     private val railHandler by lazy { Handler(Looper.getMainLooper()) }
 
     private fun railShowsPhoneApps() {
-        XposedHelpers.findAndHookMethod("ovs", cl, "onViewCreated", View::class.java, Bundle::class.java, object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("pba", cl, "onViewCreated", View::class.java, Bundle::class.java, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 rail = param.thisObject
                 // Apps opened before the rail's view (a notification, a phone app started on connect) are merged too
@@ -1153,14 +1174,14 @@ class Entry : IXposedHookLoadPackage {
     }
 
     // Open phone apps, newest first, then the rail's own recents, capped at the three slots Android Auto keeps. Apps
-    // added here before but closed since are removed; the recents Android Auto put there itself are kept. ovf.m is
-    // used rather than ovf.u because u filters the taskbar's own defaults and denied apps, which would drop ours.
+    // added here before but closed since are removed; the recents Android Auto put there itself are kept. pao.b is
+    // used rather than pao.u because u filters the taskbar's own defaults and denied apps, which would drop ours.
     private fun syncRailRecents() {
         val fragment = rail ?: return
         val model = XposedHelpers.getObjectField(fragment, "c") ?: return
         var lazy = XposedHelpers.getObjectField(model, "u")
         if (lazy == null) {
-            // ovg.x creates the lazy; it is normally built when the rail starts, but recents can record an app first
+            // paq.x creates the lazy; it is normally built when the rail starts, but recents can record an app first
             XposedHelpers.callMethod(model, "x")
             lazy = XposedHelpers.getObjectField(model, "u") ?: return
         }
@@ -1171,7 +1192,7 @@ class Entry : IXposedHookLoadPackage {
             val merged = (ours + current.filter { it !in railRecents && it !in ours }).take(3)
             railRecents.clear()
             railRecents.addAll(ours)
-            XposedHelpers.callMethod(recents, "m", merged)
+            XposedHelpers.callMethod(recents, "b", merged)
         }
     }
 
@@ -1256,28 +1277,28 @@ class Entry : IXposedHookLoadPackage {
         return RecentsRow(row, button, next)
     }
 
-    // The recents screen borrows the climate control screen (mql, the HVac car activity, 18.2's miu, which only cars
-    // with climate controls use). scv.s reads a car activity's start intent (what the host launched it with), scv.P is
-    // its onNewIntent, and scv.df finishes it (18.2: rua.s, rvk.e, rua.di). The view is set with qhd.x, the View
-    // overload; qhd.w takes a layout resource instead.
+    // The recents screen borrows the climate control screen (mun, the HVac car activity, 18.2's miu, which only cars
+    // with climate controls use). shq.s reads a car activity's start intent (what the host launched it with), shq.P is
+    // its onNewIntent, and shq.di finishes it (18.2: rua.s, rvk.e, rua.di). The view is set with qmg.x, the View
+    // overload; qmg.w takes a layout resource instead.
     private fun recentsScreen() {
-        val mql = XposedHelpers.findClass("mql", cl)
-        XposedHelpers.findAndHookMethod(mql, "a", Bundle::class.java, object : XC_MethodHook() {
+        val hvac = XposedHelpers.findClass("mun", cl)
+        XposedHelpers.findAndHookMethod(hvac, "a", Bundle::class.java, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val screen = param.thisObject
                 if ((XposedHelpers.callMethod(screen, "s") as? Intent)?.getBooleanExtra(EXTRA_RECENTS, false) == true) showRecents(screen)
             }
         })
-        XposedHelpers.findAndHookMethod("scv", cl, "P", Intent::class.java, object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("shq", cl, "P", Intent::class.java, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (!mql.isInstance(param.thisObject)) return
+                if (!hvac.isInstance(param.thisObject)) return
                 if ((param.args[0] as Intent).getBooleanExtra(EXTRA_RECENTS, false)) showRecents(param.thisObject)
             }
         })
         // The recents screen is over once it pauses, is destroyed or finishes (an app opened from it, the back
-        // gesture, or a second tap), so the next tap on the recents button opens it fresh. mql inherits J and K from
-        // sej/sef, which override them without calling scv's empty versions, so hook every declaration in its chain
-        // rather than only the base class.
+        // gesture, or a second tap), so the next tap on the recents button opens it fresh. mun inherits J and K from
+        // sjd/siz/shq, which override them without calling shq's empty versions, so hook every declaration in its
+        // chain rather than only the base class.
         val over = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.thisObject === shownRecents) {
@@ -1287,9 +1308,9 @@ class Entry : IXposedHookLoadPackage {
             }
         }
         val lifecycle = mutableSetOf<Method>()
-        var at: Class<*>? = mql
+        var at: Class<*>? = hvac
         while (at != null && at != Any::class.java) {
-            for (name in arrayOf("J", "K", "df")) {
+            for (name in arrayOf("J", "K", "di")) {
                 at.declaredMethods.firstOrNull {
                     it.name == name && it.parameterCount == 0 && it.returnType == Void.TYPE
                 }?.let { lifecycle += it }
@@ -1328,14 +1349,14 @@ class Entry : IXposedHookLoadPackage {
         }
     }
 
-    // Opens the app, then finishes the recents screen (scv.df, 18.2's rua.di) so the next time it opens fresh
+    // Opens the app, then finishes the recents screen (shq.di, 18.2's rua.di) so the next time it opens fresh
     private fun leaveRecents(screen: Any, app: ComponentName) {
         if (screen === shownRecents) {
             shownRecents = null
             screenBeforeRecents = null
         }
         startCarApp(app)
-        XposedHelpers.callMethod(screen, "df")
+        XposedHelpers.callMethod(screen, "di")
     }
 
     // Asks :car to stop the app's car screen, then AA Next to stop the app itself (not Android Auto's own apps). Music
@@ -1369,25 +1390,25 @@ class Entry : IXposedHookLoadPackage {
         }.start()
     }
 
-    // Android Auto keeps a media connection (mxe, a LiveData, 18.2's mpl) to the music app it shows and reconnects
+    // Android Auto keeps a media connection (nbe, a LiveData, 18.2's mpl) to the music app it shows and reconnects
     // when it dies (s, up to five attempts, each calling a), which would start a closed app again. A closed app's
-    // connections are ended (b), shown disconnected (m with mxb.a(myd.f), what AA shows for a connection it ended
+    // connections are ended (b), shown disconnected (m with nba.a(ncd.f), what AA shows for a connection it ended
     // itself at the end of a car session) and kept from connecting (a) until it's opened again.
     private val musicConnections = java.util.Collections.synchronizedList(ArrayList<java.lang.ref.WeakReference<Any>>())
     private val closedMusicApps: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     private fun keepClosedMusicAppsClosed() {
-        XposedHelpers.findAndHookConstructor("mxe", cl, Context::class.java, ComponentName::class.java, Bundle::class.java, object : XC_MethodHook() {
+        XposedHelpers.findAndHookConstructor("nbe", cl, Context::class.java, ComponentName::class.java, Bundle::class.java, object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 musicConnections += java.lang.ref.WeakReference(param.thisObject)
             }
         })
-        XposedHelpers.findAndHookMethod("mxe", cl, "a", object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("nbe", cl, "a", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (musicApp(param.thisObject) in closedMusicApps) param.result = null
             }
         })
-        XposedHelpers.findAndHookMethod("oak", cl, "k", Intent::class.java, XposedHelpers.findClass("scz", cl), object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("oeh", cl, "k", Intent::class.java, XposedHelpers.findClass("shu", cl), object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 (param.args[0] as Intent).component?.let { reconnectMusicApp(it.packageName) }
             }
@@ -1401,13 +1422,13 @@ class Entry : IXposedHookLoadPackage {
         musicConnections.mapNotNull { it.get() }.filter { musicApp(it) == app }
     }
 
-    // mxb.a builds the non-connected state for a myd status: 18.2's mpi.a with an mql status
+    // nba.a builds the non-connected state for a ncd status: 18.2's mpi.a with an mql status
     private fun connectionState(statusField: String) = XposedHelpers.callStaticMethod(
-        XposedHelpers.findClass("mxb", cl), "a",
-        XposedHelpers.getStaticObjectField(XposedHelpers.findClass("myd", cl), statusField),
+        XposedHelpers.findClass("nba", cl), "a",
+        XposedHelpers.getStaticObjectField(XposedHelpers.findClass("ncd", cl), statusField),
     )
 
-    // DISCONNECTED_OUT_OF_CONNECTION_LIFECYCLE (myd.f, 18.2 mql.f)
+    // DISCONNECTED_OUT_OF_CONNECTION_LIFECYCLE (ncd.f, 18.2 mql.f)
     private fun endMusicConnections(app: String) {
         closedMusicApps += app
         for (connection in musicConnectionsOf(app)) {
@@ -1416,7 +1437,7 @@ class Entry : IXposedHookLoadPackage {
         }
     }
 
-    // RECONNECTING (myd.e, 18.2 mql.a, whose mpi.a refused CONNECTED only): for the connections still watched
+    // RECONNECTING (ncd.e, 18.2 mql.a, whose mpi.a refused CONNECTED only): for the connections still watched
     // (n, hasActiveObservers, 18.2 mpl.n)
     private fun reconnectMusicApp(app: String) {
         if (!closedMusicApps.remove(app)) return
@@ -1434,18 +1455,18 @@ class Entry : IXposedHookLoadPackage {
 
     @Volatile private var carActivities: Any? = null
 
-    // jtk, the car activity manager of each car connection (18.2 jme, 17.6 ioh), lives in :car. The recents screen
+    // jwz, the car activity manager of each car connection (18.2 jme, 17.6 ioh), lives in :car. The recents screen
     // asks it to close an app with a broadcast only Android Auto itself can send: a not-exported receiver, or before
     // Android 13 Android Auto's own signature permission for exactly that.
     // Not exported either way: API 33+ says so with a flag, older versions with a permission
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private fun closeReceiver() {
-        XposedBridge.hookAllConstructors(XposedHelpers.findClass("jtk", cl), object : XC_MethodHook() {
+        XposedBridge.hookAllConstructors(XposedHelpers.findClass("jwz", cl), object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val first = carActivities == null
                 carActivities = param.thisObject
                 if (!first) return
-                val context = AndroidAppHelper.currentApplication() ?: return
+                val context = (AndroidAppHelper.currentApplication() ?: bridgeContext()) ?: return
                 val receiver = object : BroadcastReceiver() {
                     override fun onReceive(c: Context, intent: Intent) {
                         @Suppress("DEPRECATION")
@@ -1462,15 +1483,15 @@ class Entry : IXposedHookLoadPackage {
         })
     }
 
-    // What jtk.av ("stopCarActivityManager") does, for hidden screens too: jtk.u holds a screen set per display
-    // (jsw), whose f is a multimap giving the screens (jsq) of a component. A started one (H) is stopped the way av
+    // What jwz.av ("stopCarActivityManager") does, for hidden screens too: jwz.u holds a display set per car (jwl),
+    // whose f is a multimap giving the screens (jwe) of a component. A started one (H) is stopped the way av
     // stops it (y with a null argument); one an app in front of it covers isn't started, so av skips it, and is
     // finished instead (l, finishManager: out of its task and unbound). (18.2: jme.av with jlq and jlk.)
     private fun finishCarScreens(carActivities: Any, app: ComponentName) = synchronized(carActivities) {
-        val screen = XposedHelpers.findClass("jsq", cl)
+        val screen = XposedHelpers.findClass("jwe", cl)
         val stop = screen.declaredMethods.first { it.name == "y" && it.parameterCount == 1 && !it.parameterTypes[0].isPrimitive }
         for (display in (XposedHelpers.getObjectField(carActivities, "u") as Map<*, *>).values) {
-            val screens = XposedHelpers.callMethod(XposedHelpers.getObjectField(display, "f"), "c", app) as Collection<*>
+            val screens = XposedHelpers.callMethod(XposedHelpers.getObjectField(display, "f"), "f", app) as Collection<*>
             for (manager in screens.toList()) {
                 if (XposedHelpers.callMethod(manager, "H") as Boolean) stop.invoke(manager, null) else XposedHelpers.callMethod(manager, "l")
             }
@@ -1505,12 +1526,16 @@ class Entry : IXposedHookLoadPackage {
         }
     }
 
-    // A context for the bridge, which the hooks may need before any application exists. The system context
-    // is made early in every process, but it calls as "android", and the provider call is refused before it
-    // arrives because "android" is not one of Android Auto's packages. A package context for Android Auto
-    // inherits that attribution, so it is replaced with Android Auto's package and this process's uid
+    @Volatile private var packageContext: Context? = null
+
+    // A context for the hooks that must work before any application exists, and for status reports. The
+    // system context is made early in every process, but it calls as "android", and the provider call is
+    // refused before it arrives because "android" is not one of Android Auto's packages. A package context
+    // for Android Auto inherits that attribution, so it is replaced with Android Auto's package and this
+    // process's uid. Cached because every caller would otherwise rebuild it and log again
     private fun bridgeContext(): Context? {
         AndroidAppHelper.currentApplication()?.let { return it }
+        packageContext?.let { return it }
         return try {
             val thread = XposedHelpers.callStaticMethod(XposedHelpers.findClass("android.app.ActivityThread", cl), "currentActivityThread")
             val system = XposedHelpers.callMethod(thread, "getSystemContext") as Context
@@ -1530,6 +1555,7 @@ class Entry : IXposedHookLoadPackage {
                 log("bridge prefs: could not name the caller: $t")
             }
             log("bridge prefs: calling as ${context.callerName()}")
+            packageContext = context
             context
         } catch (t: Throwable) {
             log("bridge prefs: no context: $t")
@@ -1546,7 +1572,15 @@ class Entry : IXposedHookLoadPackage {
             Thread.sleep(100)
             app = AndroidAppHelper.currentApplication()
         }
-        app?.let { safely("report", track = false) { it.contentResolver.call(AndroidAutoBridge.URI, AndroidAutoBridge.LOADED, BuildConfig.VERSION_NAME, null) } }
+        val context = app ?: bridgeContext()
+        if (context == null) {
+            log("report: no context for the loaded report")
+            return@Thread
+        }
+        safely("report", track = false) {
+            context.contentResolver.call(AndroidAutoBridge.URI, AndroidAutoBridge.LOADED, BuildConfig.VERSION_NAME, null)
+            log("report: loaded ${BuildConfig.VERSION_NAME} via ${context.callerName()}")
+        }
     }.start()
 
     // Sends the hook results to AA Next's status screen: once when they're installed, then again after a
@@ -1558,7 +1592,11 @@ class Entry : IXposedHookLoadPackage {
             Thread.sleep(100)
             app = AndroidAppHelper.currentApplication()
         }
-        val context = app ?: return@Thread
+        val context = app ?: bridgeContext()
+        if (context == null) {
+            log("status: no context for $processName")
+            return@Thread
+        }
         val version = try {
             context.packageManager.getPackageInfo(GEARHEAD, 0).versionName.orEmpty()
         } catch (_: Throwable) {
@@ -1566,6 +1604,7 @@ class Entry : IXposedHookLoadPackage {
         }
         fun send() = safely("status", track = false) {
             context.contentResolver.call(AndroidAutoBridge.URI, AndroidAutoBridge.STATUS, Status.report(processName, version), null)
+            logOnce("status: reported $processName via ${context.callerName()}")
         }
         send()
         Thread.sleep(20_000)
@@ -1614,13 +1653,13 @@ class Entry : IXposedHookLoadPackage {
         end()
     }
 
-    // Android Auto marks every phone app immersive (obi with isImmersiveApp), which runs it in the full-screen
+    // Android Auto marks every phone app immersive (off with isImmersiveApp), which runs it in the full-screen
     // IMMERSIVE area and hides the rail until a swipe. Not immersive, a phone app runs in the normal app area
     // beside the rail, like any Android Auto app. The app entry's constructor takes
     // (appKey, category, parkedOnly, immersive, native), so clear immersive whenever native is set.
     private fun keepRailBesidePhoneApps() {
         val bool = Boolean::class.javaPrimitiveType
-        val appInfo = XposedHelpers.findClass("obi", cl)
+        val appInfo = XposedHelpers.findClass("off", cl)
         val constructors = appInfo.declaredConstructors.filter {
             it.parameterCount == 5 && it.parameterTypes[2] == bool && it.parameterTypes[3] == bool && it.parameterTypes[4] == bool
         }
@@ -1635,18 +1674,18 @@ class Entry : IXposedHookLoadPackage {
         log("phone apps: ${constructors.size} entry constructors on ${appInfo.name}")
     }
 
-    // The 18.3 launcher is Car App Library based (obr). h() offers Car Optimized Apps (obr.f), Entertainment Apps
-    // (obr.h, Google's Play Games tab, empty without a Play Games library) and, when adya.j(), Phone Apps (obr.g,
+    // The 18.3 launcher is Car App Library based (ofo). h() offers Car Optimized Apps (ofo.f), Entertainment Apps
+    // (ofo.h, Google's Play Games tab, empty without a Play Games library) and, when adya.j(), Phone Apps (ofo.g,
     // every launcher app). The phone tab asks the phone screen for native focus when opened, which ends projection,
-    // so obr.a(List) is hooked: the entertainment grid is emptied and every launcher app missing from Android Auto's
-    // phone grid is appended, built as oce(obt.b(obi), false) and left to Android Auto to draw. The car tab keeps
+    // so ofo.a(List) is hooked: the entertainment grid is emptied and every launcher app missing from Android Auto's
+    // phone grid is appended, built as ogc(ofr.b(off), false) and left to Android Auto to draw. The car tab keeps
     // Android Auto's own car-optimized list. (18.2: nts/ntq/ntp and TabTemplateInternal.)
-    // nzt.c loads an app label and casts the result to String. Phone apps added to the launcher can have a styled
+    // odq.c loads an app label and casts the result to String. Phone apps added to the launcher can have a styled
     // label (SpannedString), so that cast throws while the Phone Apps grid is being built. Return the plain text
     // instead; the OEM exit entry keeps its own label path. (18.2: nzt had the same cast.)
     private fun hookAppLabels() {
         val oemExit = ComponentName(GEARHEAD, "com.google.android.projection.gearhead.oem.OEMExitService")
-        XposedHelpers.findAndHookMethod("nzt", cl, "c", object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("odq", cl, "c", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val self = param.thisObject
                 val component = XposedHelpers.getObjectField(self, "a") as? ComponentName ?: return
@@ -1683,7 +1722,7 @@ class Entry : IXposedHookLoadPackage {
         // Install this before the grid hook: if it fails, leave the native launcher list alone instead of
         // building a grid that crashes on a styled label.
         hookAppLabels()
-        val launcher = XposedHelpers.findClass("obr", cl)
+        val launcher = XposedHelpers.findClass("ofo", cl)
         XposedHelpers.findAndHookMethod(launcher, "a", List::class.java, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val model = param.thisObject
@@ -1724,18 +1763,18 @@ class Entry : IXposedHookLoadPackage {
     }.getOrNull()
 
     // A taskbar shortcut for a Car App Library media app sends one of the playback-view actions with the app's media
-    // component. Android Auto's media interceptor (mwy) answers that by launching the app's phone launcher intent,
-    // which is why Spotify opens its phone UI instead of its Car App Library UI. For a package that ships a MEDIA
-    // CarAppService the launch is pointed at that service; the media processor (mwz, an nzx registered for nwd.f) then
-    // rewrites it to Android Auto's media host and carries the service in GH.ComponentExtra, which is what the car UI
-    // binds. The rail's recent items launch a bare Intent with the phone activity (ovg.m), so hotseat clicks are
-    // flagged around old.onClick and get the same treatment. YouTube has no MEDIA CarAppService and keeps its launch.
+    // component. Android Auto's media interceptor (nax in 18.3) answers that by launching the app's phone launcher
+    // intent, which is why Spotify opens its phone UI instead of its Car App Library UI. For a package that ships a
+    // MEDIA CarAppService the launch is pointed at that service; the media processor (nay.d) then rewrites it to
+    // Android Auto's media host (nzy.f) and carries the service in GH.ComponentExtra, which is what the car UI binds.
+    // The rail's recent items launch a bare Intent with the phone activity (pao.b), so hotseat clicks are flagged
+    // around opz.onClick and get the same treatment. YouTube has no MEDIA CarAppService and keeps its launch.
     private val railClick = ThreadLocal<Boolean>()
 
     private fun hookMediaAppLaunches() {
-        // old.onClick cases 9-11 are the rail's hotseat item clicks: 9 reads the current item from the view, 10/11
+        // opz.onClick cases 9-11 are the rail's hotseat item clicks: 9 reads the current item from the view, 10/11
         // click an oyp item directly. The click runs synchronously, so a thread-local flag covers the launch it makes.
-        XposedHelpers.findAndHookMethod("old", cl, "onClick", View::class.java, object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("opz", cl, "onClick", View::class.java, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (XposedHelpers.getIntField(param.thisObject, "\$cid") in 9..11) railClick.set(true) else railClick.remove()
             }
@@ -1744,66 +1783,127 @@ class Entry : IXposedHookLoadPackage {
                 railClick.remove()
             }
         })
-        XposedHelpers.findAndHookMethod("oak", cl, "k", Intent::class.java, XposedHelpers.findClass("scz", cl), object : XC_MethodHook() {
+        val options = XposedHelpers.findClass("shu", cl)
+        XposedHelpers.findAndHookMethod("oeh", cl, "k", Intent::class.java, options, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val intent = param.args[0] as? Intent ?: return
                 val target = intent.component ?: return
                 if (target.packageName == GEARHEAD || target.className in NOT_APPS) return
                 val fromRail = railClick.get() == true
                 val action = intent.action
-                if (!fromRail) {
-                    // Only a playback-view action is a media shortcut; a phone activity launch stays as it is
-                    if (action !in MEDIA_ACTIONS || intent.data != null) return
+                // A bare intent (the app grid's ofr item) or ACTION_MAIN is a plain app launch, and the
+                // playback-view actions are media shortcuts. A plain deep link keeps its target because its
+                // data is the request; a media shortcut does not, because Android Auto's media interceptor
+                // (nax) answers the action by opening the package's phone UI no matter what data it carries.
+                // The package's Car App media service is the target that reaches the car UI from every entry
+                val mediaShortcut = action != null && action in MEDIA_ACTIONS
+                if (!fromRail && !mediaShortcut) {
+                    if (intent.data != null) return
+                    if (action != null && action != Intent.ACTION_MAIN) return
                 }
                 val service = mediaCarAppForPackage(target.packageName) ?: return
-                if (service == target) return
-                // oas.f prefers AppKey and nzz.f prefers GH.TargetComponent over the component, so both must go or
-                // the interceptors resolve the old phone activity again
+                // Even when the launch already names the service, a media action or an old target extra makes
+                // the interceptors resolve the phone activity: nbf.e keys off the action, oeo.d prefers AppKey,
+                // and oeh.k prefers GH.TargetComponent over the component. Clear all of them for every rewritten
+                // launch; the media processor then reads the component, which must be the service here
                 intent.action = null
                 intent.data = null
                 intent.removeExtra("AppKey")
                 intent.removeExtra("GH.TargetComponent")
                 intent.component = service
                 logOnce("media app launches: ${if (fromRail) "rail" else action} ${target.flattenToShortString()} -> ${service.flattenToShortString()}")
+                Status.used("media app launches")
             }
         })
-        log("media app launches: taskbar shortcuts open the package's car media service")
+        // The media processor (nay) is what turns a service launch into the media host: it puts the component in
+        // GH.ComponentExtra and points the intent at nzy.f, the host that binds the CarAppService. Its own check only
+        // takes targets the app registry calls a media app, and Spotify's CarAppService is not one of those, so the
+        // launch would otherwise fall through to a plain activity start. Take exactly the services this hook resolved
+        // (18.2: mpg.k). Optional: clearing the launch's action above already keeps Android Auto's media interceptor
+        // (nax) from turning it into a phone-activity start, and a failure here must not mark the whole feature failed.
+        runCatching {
+            XposedHelpers.findAndHookMethod("nay", cl, "k", Intent::class.java, options, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (param.result == true) return
+                    val target = (param.args[0] as? Intent)?.component ?: return
+                    if (target.packageName == GEARHEAD) return
+                    if (mediaCarApps(target.packageName).none { it == target }) return
+                    param.result = true
+                    logOnce("media app launches: media processor takes ${target.flattenToShortString()}")
+                    Status.used("media app launches")
+                }
+            })
+        }.onFailure { log("media app launches: media processor hook skipped: $it") }
+        // The parked-app interceptor (nqv) runs before the media processor and starts a parked-only app itself. A
+        // media service launch is the media host's, not the parked-app path's (18.2 declined nfd.b for the same
+        // targets). Optional for the same reason as the media processor hook above.
+        runCatching {
+            XposedHelpers.findAndHookMethod("nqv", cl, "b", Intent::class.java, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (param.result != true) return
+                    val target = (param.args[0] as? Intent)?.component ?: return
+                    if (target.packageName == GEARHEAD) return
+                    if (mediaCarApps(target.packageName).none { it == target }) return
+                    param.result = false
+                    logOnce("media app launches: parked app leaves ${target.flattenToShortString()} to the media host")
+                }
+            })
+        }.onFailure { log("media app launches: parked interceptor hook skipped: $it") }
+        log("media app launches: app launches open the package's car media service")
     }
 
     // The service Android Auto itself launches for a Car App Library media app, found from the app's manifest rather
     // than from Android Auto's registry, which also lists legacy MediaBrowserServices for the same package. The target
     // must be that service: a package's phone activity is never treated as its car media entry point.
+    private val mediaCarAppCache = HashMap<String, List<ComponentName>>()
+
     private fun mediaCarAppForPackage(packageName: String): ComponentName? =
         mediaCarApps(packageName).firstOrNull()
 
-    private fun mediaCarApps(packageName: String): List<ComponentName> = runCatching {
-        if (packageName == GEARHEAD) return@runCatching emptyList()
-        val context = AndroidAppHelper.currentApplication() ?: return@runCatching emptyList()
-        val query = Intent("androidx.car.app.CarAppService")
-            .setPackage(packageName)
-            .addCategory("androidx.car.app.category.MEDIA")
-        context.packageManager.queryIntentServices(query, 0).mapNotNull { info ->
-            val service = info.serviceInfo ?: return@mapNotNull null
-            ComponentName(service.packageName, service.name)
+    private fun mediaCarApps(packageName: String): List<ComponentName> {
+        if (packageName == GEARHEAD) return emptyList()
+        synchronized(mediaCarAppCache) { mediaCarAppCache[packageName] }?.let { return it }
+        val found = runCatching {
+            // The app context is the normal source, but it is still absent during start-up; the bridge
+            // context is Android Auto's package and can query its installed services at any time
+            val context = bridgeContext() ?: error("no context")
+            val query = Intent("androidx.car.app.CarAppService")
+                .setPackage(packageName)
+                .addCategory("androidx.car.app.category.MEDIA")
+            context.packageManager.queryIntentServices(query, 0).mapNotNull { info ->
+                val service = info.serviceInfo ?: return@mapNotNull null
+                ComponentName(service.packageName, service.name)
+            }
+        }.getOrElse {
+            log("media app lookup failed: $packageName: $it")
+            emptyList()
         }
-    }.getOrElse {
-        log("media app lookup failed: $packageName: $it")
-        emptyList()
+        // Only a found service is cached: a missing context or a refused query must be able to succeed on the
+        // next launch, and a package without one is cheap to ask again
+        if (found.isNotEmpty()) {
+            synchronized(mediaCarAppCache) { mediaCarAppCache[packageName] = found }
+            logOnce("media app service: $packageName -> ${found.joinToString { it.flattenToShortString() }}")
+        } else {
+            // A miss is the interesting case for a launch that still opens the phone UI, so name the package
+            // once instead of leaving only the successful lookups in the log
+            logOnce("media app service: $packageName -> none")
+        }
+        return found
     }
 
-    // Fallback entries for launcher apps Android Auto's Phone Apps list doesn't include. obi is an app entry:
-    // (component, category, parkedOnly, immersive, native), with obf.OTHER as the category. obt.b builds the item
-    // Android Auto draws and returns null when the package has no version name, so fall back to obt's own constructor
-    // with the icon and label from PackageManager. oce pairs an item with its notification badge. Construction is
+    // Fallback entries for launcher apps Android Auto's Phone Apps list doesn't include. off is an app entry:
+    // (component, category, parkedOnly, immersive, native), with ofc.OTHER as the category. ofr.b builds the item
+    // Android Auto draws and returns null when the package has no version name, so fall back to ofr's own constructor
+    // with the icon and label from PackageManager. ogc pairs an item with its notification badge. Construction is
     // cached per process; it costs one PackageManager lookup per app, so it must not run on every template build.
     @Volatile private var phoneGridItems: List<Any>? = null
 
     private fun phoneGridItems(): List<Any>? {
         phoneGridItems?.let { return it }
         val items = runCatching {
-            val context = AndroidAppHelper.currentApplication() as? Context ?: return null
-            val appInfo = XposedHelpers.findClass("obi", cl)
-            val category = XposedHelpers.findClass("obf", cl)
+            val context = (AndroidAppHelper.currentApplication() ?: bridgeContext()) ?: return null
+            val appInfo = XposedHelpers.findClass("off", cl)
+            val category = XposedHelpers.findClass("ofc", cl)
             // R8 renames the enum constants (18.3: a..g); only the name string passed to the enum constructor keeps
             // "OTHER". Pick the constant by its public int id instead, which is 0 for OTHER in every build.
             val categoryId = category.declaredFields.firstOrNull {
@@ -1819,9 +1919,9 @@ class Entry : IXposedHookLoadPackage {
                 appInfo, ComponentName::class.java, category, Boolean::class.javaPrimitiveType,
                 Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             )
-            val item = XposedHelpers.findClass("obt", cl)
-            val withStatus = XposedHelpers.findClass("oce", cl)
-            val withBadge = withStatus.getDeclaredConstructor(XposedHelpers.findClass("ocd", cl), Boolean::class.javaPrimitiveType)
+            val item = XposedHelpers.findClass("ofr", cl)
+            val withStatus = XposedHelpers.findClass("ogc", cl)
+            val withBadge = withStatus.getDeclaredConstructor(XposedHelpers.findClass("ogb", cl), Boolean::class.javaPrimitiveType)
             val iconClass = XposedHelpers.findClass("com.google.android.apps.auto.components.graphics.icon.GhIcon", cl)
             val seen = HashSet<String>()
             var fallbacks = 0
@@ -1856,11 +1956,11 @@ class Entry : IXposedHookLoadPackage {
         return items
     }
 
-    // Phone apps get their own density from the car's screen size and dpi: qyx.G is the static method that computes
+    // Phone apps get their own density from the car's screen size and dpi: ktp.p is the static method that computes
     // it from the car's DrawingSpec (18.2 inlined the same math in otu.A; 664604 moved it into the AppFunctions
     // schema factory). Scale its answer rather than replace it, so one setting suits every car.
     private fun hookPhoneAppDensity(percent: Int) {
-        val densityClass = XposedHelpers.findClass("qyx", cl)
+        val densityClass = XposedHelpers.findClass("ktp", cl)
         val drawingSpec = XposedHelpers.findClass("com.google.android.gms.car.DrawingSpec", cl)
         val density = densityClass.declaredMethods.firstOrNull {
             Modifier.isStatic(it.modifiers) && it.returnType == Int::class.javaPrimitiveType &&
@@ -1875,8 +1975,8 @@ class Entry : IXposedHookLoadPackage {
         Status.installed("phone app size", "$percent%")
     }
 
-    // obr.a builds every launcher tab's grid from a list of oce (an item plus its notification badge; oce.a is the
-    // ocd item, ocd.c the obi app entry, obi.a() its component). Pinned apps go first, in the order they were pinned;
+    // ofo.a builds every launcher tab's grid from a list of ogc (an item plus its notification badge; ogc.a is the
+    // ogb item, ogb.c the off app entry, off.a() its component). Pinned apps go first, in the order they were pinned;
     // sortedBy is stable, so the rest keep Android Auto's order. hookLauncherTabs sorts the phone grid it builds
     // itself (its hook may run before or after this one), so this hook only has to cover the car tab. (18.2: nts.a
     // with nuf/nue/nti.)
@@ -1884,13 +1984,13 @@ class Entry : IXposedHookLoadPackage {
 
     private fun hookPinnedApps(pinned: List<String>) {
         pinnedApps = pinned
-        XposedHelpers.findAndHookMethod("obr", cl, "a", List::class.java, object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("ofo", cl, "a", List::class.java, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val apps = param.args[0] as? List<*> ?: return
                 param.args[0] = sortByPinned(apps)
             }
         })
-        log("pinned apps: obr.a orders ${pinned.size} pinned packages first")
+        log("pinned apps: ofo.a orders ${pinned.size} pinned packages first")
         Status.installed("pinned apps", "${pinned.size} package${if (pinned.size == 1) "" else "s"} pinned")
     }
 
@@ -1902,15 +2002,15 @@ class Entry : IXposedHookLoadPackage {
         }
     }
 
-    // obv.e builds the launcher's Google Assistant shortcut tiles, keyed by a fake component package. Its result is
-    // an immutable zrq list, so rebuild it through zrq's builder (zrq.j(n) -> zrl, zrl.i(item), zrl.g() -> zrq).
+    // oft.e builds the launcher's Google Assistant shortcut tiles, keyed by a fake component package. Its result is
+    // an immutable zws list, so rebuild it through zws's builder (zws.j(n) -> zwn, zwn.i(item), zwn.h() -> zws).
     // (18.2: ntw.e.)
     private fun hookAssistantTiles() {
         val hidden = setOf("NewsAssistantAction", "WeatherAssistantAction")
-        val sec = XposedHelpers.findClass("sec", cl)
-        val list = XposedHelpers.findClass("zrq", cl)
+        val sec = XposedHelpers.findClass("siw", cl)
+        val list = XposedHelpers.findClass("zws", cl)
         XposedHelpers.findAndHookMethod(
-            "obv", cl, "e", sec, Boolean::class.javaPrimitiveType,
+            "oft", cl, "e", sec, Boolean::class.javaPrimitiveType,
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val tiles = (param.result as? List<*>) ?: return
@@ -1921,14 +2021,14 @@ class Entry : IXposedHookLoadPackage {
                     if (kept.size == tiles.size) return
                     val builder = XposedHelpers.callStaticMethod(list, "j", kept.size)
                     for (tile in kept) XposedHelpers.callMethod(builder, "i", tile)
-                    param.result = XposedHelpers.callMethod(builder, "g")
+                    param.result = XposedHelpers.callMethod(builder, "h")
                 }
             })
         log("assistant tiles: News and Weather dropped")
     }
 
-    // rva is the app default manager; a(obf) and b(obf) are what everything asks for the default per category.
-    // obf.h is the category id: 1 navigation, 3 media. (18.2: rmh with ntf.)
+    // rzv is the app default manager; a(ofc) and b(ofc) are what everything asks for the default per category.
+    // ofc.h is the category id: 1 navigation, 3 media. (18.2: rmh with ntf.)
     private fun hookDefaultApps() {
         val chosen = mapOf(1 to Prefs.DEFAULT_NAV, 3 to Prefs.DEFAULT_MEDIA)
             .mapValues { ComponentName.unflattenFromString(prefs.getString(it.value, "").orEmpty()) }
@@ -1939,24 +2039,30 @@ class Entry : IXposedHookLoadPackage {
         }
         val hook = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                chosen[XposedHelpers.getIntField(param.args[0], "h")]?.let { param.result = it }
+                val category = XposedHelpers.getIntField(param.args[0], "h")
+                chosen[category]?.let {
+                    param.result = it
+                    logOnce("default apps: category $category -> ${it.flattenToShortString()}")
+                    Status.used("default apps")
+                }
             }
         }
-        val category = XposedHelpers.findClass("obf", cl)
-        XposedHelpers.findAndHookMethod("rva", cl, "a", category, hook)
-        XposedHelpers.findAndHookMethod("rva", cl, "b", category, hook)
-        log("default apps: ${chosen.size} overrides on rva")
+        val category = XposedHelpers.findClass("ofc", cl)
+        XposedHelpers.findAndHookMethod("rzv", cl, "a", category, hook)
+        XposedHelpers.findAndHookMethod("rzv", cl, "b", category, hook)
+        log("default apps: ${chosen.size} overrides on rzv " + chosen.entries.joinToString { "${it.key}=${it.value?.flattenToShortString()}" })
+        Status.installed("default apps", "${chosen.size} override(s)")
     }
 
-    // Every notification the car shows enters as a stream item: rwg (the "GH.StreamItemManager") posts it into the
+    // Every notification the car shows enters as a stream item: sbc (the "GH.StreamItemManager") posts it into the
     // centre's list through m. That covers the centre and the heads-up stream. Calls and media are separate views
     // that never post here, so what reaches it is navigation (kept) plus third-party notifications and SMS/IM
-    // (muted). nzg.J is the item's type; aakz keeps its constant names at runtime, so the kept types are
+    // (muted). odd.J is the item's type; aaqg keeps its constant names at runtime, so the kept types are
     // CALL/RECENT_CALL/MEDIA and the two navigation ones. (18.2: rnn.m with nrf, plus mxp.e for conversations,
     // which 18.3 dropped.)
     private fun hookNotifications() {
         val keep = setOf("CALL", "RECENT_CALL", "MEDIA", "NAV_NOTIFICATION_NORMAL", "NAV_NOTIFICATION_HERO")
-        XposedHelpers.findAndHookMethod("rwg", cl, "m", "nzg", Boolean::class.javaPrimitiveType, object : XC_MethodHook() {
+        XposedHelpers.findAndHookMethod("sbc", cl, "m", "odd", Boolean::class.javaPrimitiveType, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val item = param.args[0] ?: return
                 val type = XposedHelpers.callMethod(item, "J") as? Enum<*> ?: return
@@ -2067,7 +2173,7 @@ class Entry : IXposedHookLoadPackage {
         const val PHONE_SCREEN_START_MS = 15_000L
         const val DEVELOPER_SERVER_CONNECTION = 3
         const val USB_ACCESSORY_DETACHED = "android.hardware.usb.action.USB_ACCESSORY_DETACHED"
-        // Logged by the class every Phenotype flag is read through (xfj in 18.2)
+        // Logged by the class every Phenotype flag is read through (xub in 18.3.165004, xfj in earlier builds)
         const val PHENOTYPE_INVALID_FLAG = "Invalid Phenotype flag value for flag "
         // Logged by the class that applies the frame rate (jkv in 18.2), and the cap AA Next puts on it
         const val FRAME_RATE_LOG = "setFrameRateRestriction(%s)"

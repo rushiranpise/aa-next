@@ -32,6 +32,7 @@ class AndroidAutoBridge : ContentProvider() {
                 .putString(AppState.LOADED_VERSION, arg)
                 .putLong(AppState.LOADED_AT, System.currentTimeMillis())
                 .commit()
+            return Bundle().apply { putBoolean(ACK, true) }
         }
         if (method == PREFS) return Prefs.bundle(context!!.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE))
         if (method == STATUS && arg != null) {
@@ -42,6 +43,9 @@ class AndroidAutoBridge : ContentProvider() {
                     .putString(AppState.STATUS_PREFIX + process, arg)
                     .commit()
             }
+            // The hooks log this answer, so a report the app never stored is visible in logcat instead of
+            // leaving the status screen blank with no clue why
+            return Bundle().apply { putBoolean(ACK, report != null && process.isNotEmpty()) }
         }
         if (method == STOP_APP && arg != null && arg.matches(PACKAGE_NAME) && arg != Entry.GEARHEAD && arg != BuildConfig.APPLICATION_ID) {
             Thread { runAsRoot("am stop-app $arg || am kill $arg") }.start()
@@ -75,6 +79,7 @@ class AndroidAutoBridge : ContentProvider() {
         const val LOADED = "loaded"
         const val PREFS = "prefs"
         const val STATUS = "status"
+        const val ACK = "ack"
         private val PACKAGE_NAME = Regex("[A-Za-z0-9_.]+")
     }
 }
