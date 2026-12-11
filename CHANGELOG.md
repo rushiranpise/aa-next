@@ -4,6 +4,40 @@ All notable changes to AA Next are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-11
+
+Android Auto 18.3.665004 support, including the Cielo Compose rail.
+
+### Added
+
+- Support for Android Auto 18.3.665004. The flags, forced apps, app allowlist, launcher, default apps,
+  open-app tracking and recents hooks were retargeted to its renamed classes.
+- The recents button on the Compose facet bar. The bar is wrapped in a small layout that gives recents one
+  rail-thickness slot and keeps the composable rail in the remaining space, so the button works even though
+  the old `phm` view fragment is no longer used.
+
+### Fixed
+
+- Spotify no longer crash-loops when Android Auto opens it. Its Car App Library service is hidden from the
+  `CarAppService` and `SHOW_MEDIA_PLAYBACK` queries, keeping Android Auto on the MediaBrowserService path.
+- Media app launches are left to Android Auto on 665004; routing them through the Car App Library session
+  crashed the host.
+- Recents failures are logged instead of failing silently, and the button is not added twice when the rail
+  is recreated.
+
+## [1.0.8] - 2026-12-10
+
+Android Auto 18.3.165004 support.
+
+### Fixed
+
+- Retargeted the flags resolver and the forced apps, app allowlist, launcher, recents and default apps hooks
+  to 18.3.165004's renamed classes.
+- Phone Apps' enable and package-list flags apply again on 165004.
+- Media app launches route through the package's MEDIA Car App Service on 165004.
+- Bridge status reports return ACKs, so a missing hook report is visible instead of leaving the status
+  screen blank.
+
 ## [1.0.7] - 2026-11-30
 
 Android Auto 18.3 support.
@@ -57,6 +91,8 @@ Android Auto 18.3 support.
 
 Earlier releases are on the [GitHub releases page](https://github.com/rushiranpise/aa-next/releases).
 
+[1.1.0]: https://github.com/rushiranpise/aa-next/compare/v1.0.8...v1.1.0
+[1.0.8]: https://github.com/rushiranpise/aa-next/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/rushiranpise/aa-next/compare/v1.0.6...v1.0.7
 [1.0.6]: https://github.com/rushiranpise/aa-next/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/rushiranpise/aa-next/compare/v1.0.2...v1.0.5
