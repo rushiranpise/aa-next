@@ -122,6 +122,34 @@ class Dex(private val apk: File?, private val cache: File?, private val cl: Clas
     }
 
     /**
+     * Like [clazz], but the query may describe several classes and [accept] picks the one with the
+     * expected shape: the string or signature that finds the class is rarely unique on its own, so the
+     * shape check (fields, methods by signature) is what settles it. Exactly one usable class must
+     * remain, otherwise the hook fails loudly instead of landing on an unrelated class.
+     */
+    fun clazzFiltered(key: String, hint: String? = null, accept: (Class<*>) -> Boolean = { true }, query: ClassMatcher.() -> Unit): Class<*>? {
+        if (hint != null) {
+            val named = try {
+                XposedHelpers.findClassIfExists(hint, cl)
+            } catch (_: Throwable) {
+                null
+            }
+            if (named != null && runCatching { accept(named) }.getOrDefault(false)) return named
+        }
+        val names = answer(key) { dex ->
+            dex.findClass { matcher(ClassMatcher().apply(query)) }.joinToString(";") { it.name }
+        } ?: return null
+        val usable = names.split(';').filter { it.isNotBlank() }
+            .mapNotNull { runCatching { XposedHelpers.findClassIfExists(it, cl) }.getOrNull() }
+            .filter { runCatching { accept(it) }.getOrDefault(false) }
+        if (usable.size != 1) {
+            log("dex: $key matched ${usable.size} usable classes")
+            return null
+        }
+        return usable[0]
+    }
+
+    /**
      * Every class [query] describes, for the cases where the class to hook is the one thing several
      * matches have in common rather than a match itself.
      */
