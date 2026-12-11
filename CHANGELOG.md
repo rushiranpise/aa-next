@@ -4,6 +4,18 @@ All notable changes to AA Next are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-11
+
+### Fixed
+
+- The app drawer no longer closes projection when opened. The allowlist verifier behind the launcher
+  service check is package-private after R8 renaming, so calling it by reflection threw
+  `IllegalAccessException`; the check then rejected Gearhead's own launcher service and the drawer's
+  intent resolved to nothing.
+- Every hook now resolves classes and methods by shape instead of a fixed name. A name hint is accepted
+  only when the class or method matches the expected structure, and DexKit matches must be unique, so
+  the hooks survive R8 renames instead of silently landing on the wrong target.
+
 ## [1.1.0] - 2026-12-11
 
 Android Auto 18.3.665004 support, including the Cielo Compose rail.
@@ -91,6 +103,7 @@ Android Auto 18.3 support.
 
 Earlier releases are on the [GitHub releases page](https://github.com/rushiranpise/aa-next/releases).
 
+[1.1.1]: https://github.com/rushiranpise/aa-next/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/rushiranpise/aa-next/compare/v1.0.8...v1.1.0
 [1.0.8]: https://github.com/rushiranpise/aa-next/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/rushiranpise/aa-next/compare/v1.0.6...v1.0.7
