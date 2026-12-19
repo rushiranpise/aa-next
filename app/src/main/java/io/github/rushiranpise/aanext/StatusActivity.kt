@@ -1,5 +1,6 @@
 package io.github.rushiranpise.aanext
 
+import android.content.Intent
 import android.os.Bundle
 import android.graphics.drawable.GradientDrawable
 import android.view.View
@@ -25,6 +26,7 @@ import org.json.JSONObject
 // a running Android Auto.
 class StatusActivity : AppCompatActivity() {
     private lateinit var content: LinearLayout
+    private lateinit var hint: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -37,6 +39,7 @@ class StatusActivity : AppCompatActivity() {
         }
         findViewById<MaterialToolbar>(R.id.toolbar).setNavigationOnClickListener { finish() }
         content = findViewById(R.id.content)
+        hint = findViewById(R.id.hint)
     }
 
     // Read again on every return, so coming back from Open Auto picks up the report it just made
@@ -48,18 +51,21 @@ class StatusActivity : AppCompatActivity() {
 
     private fun show(report: JSONObject?) {
         if (report == null) {
+            hint.isVisible = false
             textCard(getString(R.string.hook_status_no_report), getString(R.string.hook_status_no_report_body))
             return
         }
         val hooks = report.optJSONArray("hooks") ?: JSONArray()
         val items = (0 until hooks.length()).mapNotNull { runCatching { hooks.getJSONObject(it) }.getOrNull() }
+        // Failed and off hooks are the ones worth acting on, so they come before the working ones
         val failed = items.filter { it.optString("state") == Status.FAILED }.sortedBy { it.optString("name") }
-        val ready = items.filter { it.optString("state") == Status.READY }.sortedBy { it.optString("name") }
         val off = items.filter { it.optString("state") == Status.OFF }.sortedBy { it.optString("name") }
+        val ready = items.filter { it.optString("state") == Status.READY }.sortedBy { it.optString("name") }
+        hint.isVisible = items.any { HookTarget.of(it.optString("name")) != null }
         // The home screen already carries the dashboard totals, so this page starts with the hook groups
         if (failed.isNotEmpty()) section(getString(R.string.hook_status_failed_group, failed.size), failed)
-        if (ready.isNotEmpty()) section(getString(R.string.hook_status_ready_group, ready.size), ready)
         if (off.isNotEmpty()) section(getString(R.string.hook_status_off_group, off.size), off)
+        if (ready.isNotEmpty()) section(getString(R.string.hook_status_ready_group, ready.size), ready)
     }
 
     private fun section(header: String, hooks: List<JSONObject>) {
@@ -125,7 +131,27 @@ class StatusActivity : AppCompatActivity() {
             )
         }
         status.setPadding(12.dp, 5.dp, 12.dp, 5.dp)
+
+        // Every hook that has a settings screen gets a chevron and opens it, with the controlling row
+        // brought into view. Hooks with no switch still open the category that covers them.
+        HookTarget.of(name)?.let { target ->
+            row.findViewById<ImageView>(R.id.chevron).isVisible = true
+            row.isClickable = true
+            row.isFocusable = true
+            row.setOnClickListener { open(target) }
+        }
         return row
+    }
+
+    private fun open(target: HookTarget) {
+        if (target.flags) {
+            startActivity(Intent(this, FlagsActivity::class.java))
+            return
+        }
+        val intent = Intent(this, CategoryActivity::class.java)
+            .putExtra(Category.EXTRA, target.category.name)
+        target.focus?.let { intent.putExtra(Category.FOCUS, it) }
+        startActivity(intent)
     }
 
     private fun textCard(title: String, body: String) {

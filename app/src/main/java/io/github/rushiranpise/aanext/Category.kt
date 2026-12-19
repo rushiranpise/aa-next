@@ -81,6 +81,8 @@ enum class Category(
 
     companion object {
         const val EXTRA = "category"
+        // A preference row to bring into view when a Hook status row sends the user here
+        const val FOCUS = "focus"
 
         fun from(name: String?): Category = values().firstOrNull { it.name == name } ?: DRIVING
     }

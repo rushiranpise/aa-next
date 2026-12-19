@@ -154,6 +154,7 @@
     <string name="restart_open_auto">Restart and open Android Auto</string>
     <string name="open_auto_failed">Could not open Android Auto.</string>
     <string name="hook_status">Hook status</string>
+    <string name="hook_status_hint">Tap a hook to open its settings.</string>
     <string name="hook_status_waiting">Waiting for Android Auto…</string>
     <string name="hook_status_all_good">Everything is working</string>
     <string name="hook_status_no_failures">No failures · %1$d off</string>

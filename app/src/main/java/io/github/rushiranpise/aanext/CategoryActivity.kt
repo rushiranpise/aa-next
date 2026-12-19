@@ -1,11 +1,17 @@
 package io.github.rushiranpise.aanext
 
 import android.content.Intent
+import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
 import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
+import androidx.core.graphics.ColorUtils
+import androidx.core.widget.NestedScrollView
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.color.MaterialColors
 import io.github.rushiranpise.aanext.headunit.HeadUnitActivity
 
 // One category per screen: its name in the app bar, then its description and groups. The rows are the
@@ -14,11 +20,13 @@ class CategoryActivity : SettingsScreen() {
     private lateinit var category: Category
     private lateinit var toolbar: MaterialToolbar
     private var flagsSummary: TextView? = null
+    private var focus: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         category = Category.from(intent.getStringExtra(Category.EXTRA))
+        focus = intent.getStringExtra(Category.FOCUS)
         rowContainer = category.container
         rowOnContainer = category.onContainer
         setContentView(R.layout.activity_category)
@@ -38,6 +46,31 @@ class CategoryActivity : SettingsScreen() {
             Category.ABOUT -> about()
         }
         if (category == Category.ABOUT) checkForUpdates(offer = false)
+        focus?.let(::focusRow)
+    }
+
+    // A Hook status row names the setting it belongs to. Scroll that row into view and mark it briefly, so
+    // a failed or off hook lands on the switch that controls it instead of the top of the category.
+    private fun focusRow(key: String) {
+        val target = content.findViewWithTag<View>(key) ?: return
+        val scroll = findViewById<NestedScrollView>(R.id.scroll)
+        target.post {
+            val rect = Rect()
+            target.getDrawingRect(rect)
+            content.offsetDescendantRectToMyCoords(target, rect)
+            scroll.smoothScrollTo(0, (rect.top - 12.dp).coerceAtLeast(0))
+            val original = target.background
+            target.background = GradientDrawable().apply {
+                cornerRadius = 20.dp.toFloat()
+                setColor(
+                    ColorUtils.setAlphaComponent(
+                        MaterialColors.getColor(target, com.google.android.material.R.attr.colorPrimaryContainer),
+                        140,
+                    )
+                )
+            }
+            target.postDelayed({ target.background = original }, 1600)
+        }
     }
 
     private fun header() {
@@ -85,6 +118,7 @@ class CategoryActivity : SettingsScreen() {
     private fun screen() {
         section(R.string.group_phone_screen) {
             row(R.drawable.ic_smartphone, R.string.phone_screen).apply {
+                tag = HookTarget.PHONE_SCREEN
                 findViewById<TextView>(R.id.summary).setText(R.string.phone_screen_summary)
                 setOnClickListener { open(Intent(this@CategoryActivity, HeadUnitActivity::class.java)) }
             }
@@ -109,6 +143,7 @@ class CategoryActivity : SettingsScreen() {
         }
         section(R.string.group_advanced) {
             row(R.drawable.ic_flag, R.string.flags_hint).apply {
+                tag = Prefs.FLAGS
                 flagsSummary = findViewById(R.id.summary)
                 setOnClickListener { open(Intent(this@CategoryActivity, FlagsActivity::class.java)) }
             }

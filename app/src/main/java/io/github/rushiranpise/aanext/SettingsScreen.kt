@@ -139,6 +139,7 @@ abstract class SettingsScreen : AppCompatActivity() {
 
     protected fun LinearLayout.toggle(key: String, icon: Int, title: Int, summary: Int, onEnabled: (() -> Unit)? = null): View {
         val row = row(icon, title)
+        row.tag = key
         row.findViewById<TextView>(R.id.summary).setText(summary)
         val switch = row.findViewById<MaterialSwitch>(R.id.toggle).apply {
             isVisible = true
@@ -225,6 +226,7 @@ abstract class SettingsScreen : AppCompatActivity() {
 
     protected fun LinearLayout.picker(key: String, icon: Int, title: Int, choices: List<ComponentName>) {
         val row = row(icon, title)
+        row.tag = key
         val summary = row.findViewById<TextView>(R.id.summary)
         fun current() = ComponentName.unflattenFromString(prefs.getString(key, "").orEmpty())
         summary.text = label(current())
@@ -244,6 +246,7 @@ abstract class SettingsScreen : AppCompatActivity() {
     // A percentage of the size Android Auto picks for each car's screen, so one choice suits every car
     protected fun LinearLayout.appSize() {
         val row = row(R.drawable.ic_zoom_in, R.string.phone_app_size)
+        row.tag = Prefs.PHONE_APP_SCALE
         val summary = row.findViewById<TextView>(R.id.summary)
         fun label(percent: Int) = if (percent == 100) getString(R.string.phone_app_size_default) else "$percent%"
         summary.text = label(prefs.getInt(Prefs.PHONE_APP_SCALE, 100))
@@ -263,6 +266,7 @@ abstract class SettingsScreen : AppCompatActivity() {
     // The largest picture the car may get: a car offers the sizes it can show and Android Auto takes the first allowed
     protected fun LinearLayout.resolution() {
         val row = row(R.drawable.ic_high_quality, R.string.video_resolution)
+        row.tag = Prefs.VIDEO_RESOLUTION
         val summary = row.findViewById<TextView>(R.id.summary)
         fun label(value: String) = value.ifEmpty { getString(R.string.video_resolution_car) }
         summary.text = label(prefs.getString(Prefs.VIDEO_RESOLUTION, "").orEmpty())
@@ -282,6 +286,7 @@ abstract class SettingsScreen : AppCompatActivity() {
     // How long Android Auto keeps a heads-up notification on screen
     protected fun LinearLayout.notificationTimeout() {
         val row = row(R.drawable.ic_notifications_off, R.string.notification_timeout)
+        row.tag = Prefs.NOTIFICATION_TIMEOUT
         val summary = row.findViewById<TextView>(R.id.summary)
         fun label(ms: Int) = if (ms == Prefs.NOTIFICATION_TIMEOUT_DEFAULT) {
             getString(R.string.notification_timeout_default)
@@ -306,6 +311,7 @@ abstract class SettingsScreen : AppCompatActivity() {
     // Stored in the order the apps were ticked, which is the order they get in the launcher
     protected fun LinearLayout.pinnedApps() {
         val row = row(R.drawable.ic_push_pin, R.string.pinned_apps)
+        row.tag = Prefs.PINNED_APPS
         val summary = row.findViewById<TextView>(R.id.summary)
         fun pinned() = prefs.getString(Prefs.PINNED_APPS, "").orEmpty().split(',').filter { it.isNotEmpty() }
         fun describe(apps: List<String>) =
