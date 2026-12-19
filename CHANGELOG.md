@@ -4,6 +4,21 @@ All notable changes to AA Next are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-18
+
+### Added
+
+- Hook status rows are now interactive. Tapping a failed, off, or ready hook opens the settings screen that
+  controls it, scrolls to the matching switch or row, and briefly highlights it. Hooks without a dedicated
+  switch (Spotify's Car App service, app labels, open-app tracking) open their category instead, and Flags
+  opens the Feature flags editor directly.
+- Hook status rows with a destination show a chevron, and a short hint explains that a hook opens its
+  settings.
+
+### Changed
+
+- Hook status now lists Failed first, then Off, then Ready, so the hooks worth acting on are at the top.
+
 ## [1.1.1] - 2026-12-11
 
 ### Fixed
@@ -103,6 +118,7 @@ Android Auto 18.3 support.
 
 Earlier releases are on the [GitHub releases page](https://github.com/rushiranpise/aa-next/releases).
 
+[1.2.0]: https://github.com/rushiranpise/aa-next/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/rushiranpise/aa-next/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/rushiranpise/aa-next/compare/v1.0.8...v1.1.0
 [1.0.8]: https://github.com/rushiranpise/aa-next/compare/v1.0.7...v1.0.8
